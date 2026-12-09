@@ -2,6 +2,16 @@
 
 Aplicação desktop em **Rust (Tauri v2)** + **TypeScript & React** para controlar outro computador ou espelhar a sua tela na rede local (ou via IP direto / VPN).
 
+## Download (Windows)
+
+Baixe e execute o mesmo arquivo nos dois computadores (não precisa de instalação):
+
+- **[Baixar `localcontrol.exe` (Última versão)](https://github.com/IcaroGundim/localcontrol/releases/latest/download/localcontrol.exe)**
+- Versão atual (`v0.1.0`): [`localcontrol.exe`](https://github.com/IcaroGundim/localcontrol/releases/download/v0.1.0/localcontrol.exe)
+- Todas as versões: [GitHub Releases](https://github.com/IcaroGundim/localcontrol/releases)
+
+> Na primeira execução, se o Firewall do Windows solicitar permissão, libere em **Redes Privadas** (`55318/UDP` para descoberta LAN e `55319/TCP` para transmissão).
+
 ## Modos dentro do mesmo aplicativo
 
 1. **Controlar / Espelhar**:
