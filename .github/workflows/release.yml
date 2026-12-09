@@ -1,0 +1,37 @@
+name: Release LocalControl
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri executable
+        run: npx tauri build --no-bundle
+
+      - name: Create GitHub Release with localcontrol.exe
+        uses: softprops/action-gh-release@v2
+        with:
+          files: src-tauri/target/release/localcontrol.exe
+          generate_release_notes: true

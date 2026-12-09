@@ -1,0 +1,35 @@
+[package]
+name = "localcontrol"
+version = "0.1.0"
+description = "Controle remoto de computadores na rede local estilo LocalSend"
+authors = ["LocalControl"]
+edition = "2021"
+
+[lib]
+name = "localcontrol_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["ws"] }
+tokio-tungstenite = "0.30"
+futures-util = "0.3"
+socket2 = { version = "0.6", features = ["all"] }
+local-ip-address = "0.6"
+xcap = "0.9"
+enigo = "0.6"
+jpeg-encoder = "0.7"
+arboard = { version = "3.7", default-features = false }
+uuid = { version = "1", features = ["v4"] }
+hostname = "0.4"
+dirs = "6"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "stream", "charset", "http2", "system-proxy"] }
+semver = "1"
