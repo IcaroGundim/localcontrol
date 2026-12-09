@@ -265,7 +265,7 @@ export function SettingsView({
               <input
                 type="range"
                 min={10}
-                max={45}
+                max={60}
                 value={config.max_fps}
                 onChange={(e) =>
                   onUpdateConfig({ max_fps: Number(e.target.value) })

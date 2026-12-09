@@ -7,6 +7,7 @@ import type {
   ClientMsg,
   ControllerEvent,
   IncomingControlRequest,
+  ParsedCursorPacket,
   ParsedVideoFrame,
   PeerInfo,
   SelfDeviceInfo,
@@ -15,7 +16,9 @@ import type {
 } from "./types";
 
 const FRAME_KIND_VIDEO = 0x01;
+const FRAME_KIND_CURSOR = 0x02;
 const FRAME_HEADER_LEN = 19;
+const CURSOR_PACKET_LEN = 6;
 
 export function parseVideoFrame(buffer: ArrayBuffer): ParsedVideoFrame | null {
   if (buffer.byteLength <= FRAME_HEADER_LEN) return null;
@@ -31,6 +34,21 @@ export function parseVideoFrame(buffer: ArrayBuffer): ParsedVideoFrame | null {
   return { monitorIdx, width, height, seq, jpeg };
 }
 
+export function parseCursorPacket(buffer: ArrayBuffer): ParsedCursorPacket | null {
+  if (buffer.byteLength !== CURSOR_PACKET_LEN) return null;
+  const view = new DataView(buffer);
+  if (view.getUint8(0) !== FRAME_KIND_CURSOR) return null;
+  const x_norm = view.getUint16(1, false) / 65535;
+  const y_norm = view.getUint16(3, false) / 65535;
+  const flags = view.getUint8(5);
+  return {
+    x_norm,
+    y_norm,
+    visible: (flags & 0x01) !== 0,
+    clicking: (flags & 0x02) !== 0,
+  };
+}
+
 export interface LocalRelayHandle {
   sendMsg: (msg: ClientMsg) => boolean;
   close: () => void;
@@ -39,6 +57,7 @@ export interface LocalRelayHandle {
 export function openLocalRelaySocket(
   port: number,
   onFrame: (frame: ParsedVideoFrame) => void,
+  onCursor?: (cursor: ParsedCursorPacket) => void,
 ): LocalRelayHandle {
   let ws: WebSocket | null = null;
   let closed = false;
@@ -50,9 +69,14 @@ export function openLocalRelaySocket(
     ws.binaryType = "arraybuffer";
     ws.onmessage = (evt) => {
       if (evt.data instanceof ArrayBuffer) {
-        const parsed = parseVideoFrame(evt.data);
-        if (parsed) {
-          onFrame(parsed);
+        if (evt.data.byteLength === CURSOR_PACKET_LEN) {
+          const cur = parseCursorPacket(evt.data);
+          if (cur && onCursor) onCursor(cur);
+        } else {
+          const parsed = parseVideoFrame(evt.data);
+          if (parsed) {
+            onFrame(parsed);
+          }
         }
       }
     };

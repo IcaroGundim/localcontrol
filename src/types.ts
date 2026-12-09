@@ -130,6 +130,13 @@ export interface ParsedVideoFrame {
   jpeg: Uint8Array;
 }
 
+export interface ParsedCursorPacket {
+  x_norm: number;
+  y_norm: number;
+  visible: boolean;
+  clicking: boolean;
+}
+
 export interface UpdateInfo {
   current_version: string;
   latest_version: string;

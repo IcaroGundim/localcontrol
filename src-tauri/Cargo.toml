@@ -1,6 +1,6 @@
 [package]
 name = "localcontrol"
-version = "0.1.2"
+version = "0.1.3"
 description = "Controle remoto de computadores na rede local estilo LocalSend"
 authors = ["LocalControl"]
 edition = "2021"
@@ -33,3 +33,15 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "stream", "charset", "http2", "system-proxy"] }
 semver = "1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common",
+] }

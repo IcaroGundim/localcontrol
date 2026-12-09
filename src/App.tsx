@@ -48,6 +48,7 @@ import type {
   ClientMsg,
   IncomingControlRequest,
   MonitorInfo,
+  ParsedCursorPacket,
   ParsedVideoFrame,
   PeerInfo,
   UpdateInfo,
@@ -90,8 +91,11 @@ export default function App() {
     useState<MirrorSendingState | null>(null);
   const [rttMs, setRttMs] = useState<number | null>(null);
 
-  // Imperative frame distribution + local loopback relay (zero React re-renders per frame)
+  // Imperative frame & cursor distribution + local loopback relay (zero React re-renders per frame)
   const frameListenersRef = useRef<Set<(frame: ParsedVideoFrame) => void>>(
+    new Set(),
+  );
+  const cursorListenersRef = useRef<Set<(cursor: ParsedCursorPacket) => void>>(
     new Set(),
   );
   const relayRef = useRef<LocalRelayHandle | null>(null);
@@ -118,6 +122,16 @@ export default function App() {
       frameListenersRef.current.add(cb);
       return () => {
         frameListenersRef.current.delete(cb);
+      };
+    },
+    [],
+  );
+
+  const subscribeCursor = useCallback(
+    (cb: (cursor: ParsedCursorPacket) => void) => {
+      cursorListenersRef.current.add(cb);
+      return () => {
+        cursorListenersRef.current.delete(cb);
       };
     },
     [],
@@ -161,6 +175,11 @@ export default function App() {
           latestResolutionRef.current = `${frame.width}x${frame.height}`;
           for (const listener of frameListenersRef.current) {
             listener(frame);
+          }
+        },
+        (cursor) => {
+          for (const listener of cursorListenersRef.current) {
+            listener(cursor);
           }
         },
       );
@@ -648,6 +667,7 @@ export default function App() {
           presenterAlias={activeMirrorSession.presenter_alias}
           presenterIp={activeMirrorSession.presenter_ip}
           subscribeFrames={subscribeFrames}
+          subscribeCursor={subscribeCursor}
           onCloseMirror={terminateMirrorSession}
         />
       )}

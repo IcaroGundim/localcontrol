@@ -4,15 +4,15 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering},
     Arc,
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio_tungstenite::{client_async, tungstenite::Message, WebSocketStream};
 
-use crate::capture::{list_monitors, CaptureBuffers, MonitorCapturer};
+use crate::capture::{list_monitors, read_cursor_on_monitor, spawn_capture_pipeline, CursorSnapshot};
 use crate::local_relay::LocalFrameRelay;
-use crate::protocol::{encode_video_frame, now_ms, ClientMsg, MonitorInfo, ServerMsg};
+use crate::protocol::{encode_cursor_packet, now_ms, ClientMsg, MonitorInfo, ServerMsg};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -156,7 +156,7 @@ pub async fn start_controller_session(
                 incoming = ws_rx.next() => {
                     match incoming {
                         Some(Ok(Message::Binary(bytes))) => {
-                            relay.push_frame(bytes.to_vec());
+                            relay.push_packet(bytes.to_vec());
                         }
                         Some(Ok(Message::Text(txt))) => {
                             if let Ok(msg) = serde_json::from_str::<ServerMsg>(&txt) {
@@ -236,6 +236,7 @@ pub async fn start_controller_session(
 }
 
 /// Starts mirroring THIS computer's screen to a destination PC (presenter remains in full control).
+/// Includes a 60Hz hardware cursor overlay stream so the presenter's cursor renders crisply.
 pub async fn start_mirror_session(
     app: AppHandle,
     client_slot: Arc<Mutex<Option<ClientSessionHandle>>>,
@@ -288,16 +289,23 @@ pub async fn start_mirror_session(
     let slot_cleanup = client_slot.clone();
     tokio::spawn(async move {
         let mut ping_interval = tokio::time::interval(Duration::from_secs(2));
+        let mut cursor_interval = tokio::time::interval(Duration::from_millis(16));
         let disconnect_reason: String;
 
         let capture_running = Arc::new(AtomicBool::new(false));
         let active_monitor = Arc::new(AtomicUsize::new(0));
         let quality = Arc::new(AtomicU8::new(default_quality));
-        let max_width = Arc::new(AtomicU32::new(default_max_width));
-        let max_fps = Arc::new(AtomicU8::new(default_max_fps));
+        let max_width = Arc::new(AtomicU32::new(if default_max_width == 0 || default_max_width > 1280 {
+            1280
+        } else {
+            default_max_width
+        }));
+        let max_fps = Arc::new(AtomicU8::new(default_max_fps.max(30)));
         let force_keyframe = Arc::new(AtomicBool::new(true));
         let (frame_tx, mut frame_rx) = watch::channel((0u64, Vec::<u8>::new()));
         let mut last_sent_seq = 0u64;
+        let mut cached_monitors: Vec<MonitorInfo> = Vec::new();
+        let mut last_cursor: Option<CursorSnapshot> = None;
 
         loop {
             tokio::select! {
@@ -314,6 +322,30 @@ pub async fn start_mirror_session(
                         if ws_tx.send(Message::Text(txt.into())).await.is_err() {
                             disconnect_reason = "Conexão perdida com o computador de destino.".to_string();
                             break;
+                        }
+                    }
+                }
+                _ = cursor_interval.tick(), if capture_running.load(Ordering::Relaxed) => {
+                    let idx = active_monitor.load(Ordering::Relaxed);
+                    if let Some(mon) = cached_monitors.get(idx).or_else(|| cached_monitors.first()) {
+                        if let Some(cur) = read_cursor_on_monitor(mon) {
+                            let changed = match last_cursor {
+                                None => true,
+                                Some(prev) => {
+                                    prev.visible != cur.visible
+                                        || prev.clicking != cur.clicking
+                                        || (prev.x_norm - cur.x_norm).abs() > 0.0005
+                                        || (prev.y_norm - cur.y_norm).abs() > 0.0005
+                                }
+                            };
+                            if changed {
+                                last_cursor = Some(cur);
+                                let pkt = encode_cursor_packet(cur.x_norm, cur.y_norm, cur.visible, cur.clicking);
+                                if ws_tx.send(Message::Binary(pkt.into())).await.is_err() {
+                                    disconnect_reason = "Conexão perdida ao enviar cursor.".to_string();
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -337,6 +369,7 @@ pub async fn start_mirror_session(
                         ClientMsg::SetMonitor { index } => {
                             active_monitor.store(index, Ordering::Relaxed);
                             force_keyframe.store(true, Ordering::Relaxed);
+                            last_cursor = None;
                         }
                         ClientMsg::SetQuality { quality: q, max_width: mw, max_fps: fps } => {
                             quality.store(q.clamp(25, 95), Ordering::Relaxed);
@@ -367,6 +400,7 @@ pub async fn start_mirror_session(
                                         let monitors = list_monitors().unwrap_or_default();
                                         let primary_idx = monitors.iter().position(|m| m.is_primary).unwrap_or(0);
                                         active_monitor.store(primary_idx, Ordering::Relaxed);
+                                        cached_monitors = monitors.clone();
 
                                         let _ = app.emit("controller-event", ControllerEvent::MirrorStarted {
                                             session_id,
@@ -376,63 +410,15 @@ pub async fn start_mirror_session(
                                         });
 
                                         if !capture_running.swap(true, Ordering::SeqCst) {
-                                            let cr = capture_running.clone();
-                                            let am = active_monitor.clone();
-                                            let q = quality.clone();
-                                            let mw = max_width.clone();
-                                            let mfps = max_fps.clone();
-                                            let fk = force_keyframe.clone();
-                                            let ftx = frame_tx.clone();
-
-                                            std::thread::spawn(move || {
-                                                let mut capturer = MonitorCapturer::new();
-                                                let mut bufs = CaptureBuffers::new();
-                                                let mut last_hash: Option<u64> = None;
-                                                let mut seq: u64 = 0;
-                                                let mut last_sent = Instant::now() - Duration::from_secs(2);
-
-                                                while cr.load(Ordering::Relaxed) {
-                                                    let tick_start = Instant::now();
-                                                    let fps = mfps.load(Ordering::Relaxed).clamp(5, 60) as u64;
-                                                    let frame_budget = Duration::from_millis(1000 / fps);
-                                                    let mon_idx = am.load(Ordering::Relaxed);
-                                                    let qual = q.load(Ordering::Relaxed);
-                                                    let width = mw.load(Ordering::Relaxed);
-                                                    let forced = fk.swap(false, Ordering::Relaxed)
-                                                        || last_sent.elapsed() >= Duration::from_millis(1000);
-
-                                                    match capturer.capture_next_jpeg(
-                                                        mon_idx,
-                                                        qual,
-                                                        width,
-                                                        last_hash,
-                                                        forced,
-                                                        frame_budget,
-                                                        &mut bufs,
-                                                    ) {
-                                                        Ok(Some(frame)) => {
-                                                            last_hash = Some(frame.hash);
-                                                            seq += 1;
-                                                            last_sent = Instant::now();
-                                                            let packet = encode_video_frame(
-                                                                mon_idx as u16,
-                                                                frame.width,
-                                                                frame.height,
-                                                                seq,
-                                                                &frame.jpeg,
-                                                            );
-                                                            let _ = ftx.send((seq, packet));
-                                                        }
-                                                        Ok(None) => {}
-                                                        Err(_) => std::thread::sleep(Duration::from_millis(120)),
-                                                    }
-
-                                                    let elapsed = tick_start.elapsed();
-                                                    if elapsed < frame_budget {
-                                                        std::thread::sleep(frame_budget - elapsed);
-                                                    }
-                                                }
-                                            });
+                                            spawn_capture_pipeline(
+                                                capture_running.clone(),
+                                                active_monitor.clone(),
+                                                quality.clone(),
+                                                max_width.clone(),
+                                                max_fps.clone(),
+                                                force_keyframe.clone(),
+                                                frame_tx.clone(),
+                                            );
                                         }
                                     }
                                     ServerMsg::Rejected { reason } => {

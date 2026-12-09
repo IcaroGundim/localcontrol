@@ -5,7 +5,9 @@ pub const MULTICAST_ADDR: &str = "239.255.77.88";
 pub const DEFAULT_DISCOVERY_PORT: u16 = 55318;
 pub const DEFAULT_CONTROL_PORT: u16 = 55319;
 pub const FRAME_KIND_VIDEO: u8 = 0x01;
+pub const FRAME_KIND_CURSOR: u8 = 0x02;
 pub const FRAME_HEADER_LEN: usize = 19;
+pub const CURSOR_PACKET_LEN: usize = 6;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveryBeacon {
@@ -188,6 +190,36 @@ pub fn encode_video_frame(
     out
 }
 
+/// Encodes a compact 6-byte cursor state packet (`[kind=0x02, x_u16, y_u16, flags]`).
+pub fn encode_cursor_packet(x_norm: f64, y_norm: f64, visible: bool, clicking: bool) -> Vec<u8> {
+    let x = (x_norm.clamp(0.0, 1.0) * 65535.0).round() as u16;
+    let y = (y_norm.clamp(0.0, 1.0) * 65535.0).round() as u16;
+    let mut flags = 0u8;
+    if visible {
+        flags |= 0x01;
+    }
+    if clicking {
+        flags |= 0x02;
+    }
+    let mut out = Vec::with_capacity(CURSOR_PACKET_LEN);
+    out.push(FRAME_KIND_CURSOR);
+    out.extend_from_slice(&x.to_be_bytes());
+    out.extend_from_slice(&y.to_be_bytes());
+    out.push(flags);
+    out
+}
+
+#[cfg(test)]
+pub fn decode_cursor_packet(data: &[u8]) -> Option<(f64, f64, bool, bool)> {
+    if data.len() != CURSOR_PACKET_LEN || data[0] != FRAME_KIND_CURSOR {
+        return None;
+    }
+    let x = u16::from_be_bytes([data[1], data[2]]) as f64 / 65535.0;
+    let y = u16::from_be_bytes([data[3], data[4]]) as f64 / 65535.0;
+    let flags = data[5];
+    Some((x, y, (flags & 0x01) != 0, (flags & 0x02) != 0))
+}
+
 /// Decodes a binary video frame header and returns `(monitor_idx, width, height, seq, jpeg_slice)`.
 #[cfg(test)]
 pub fn decode_video_frame(data: &[u8]) -> Option<(u16, u32, u32, u64, &[u8])> {
@@ -224,6 +256,16 @@ mod tests {
         assert_eq!(h, 1080);
         assert_eq!(seq, 42);
         assert_eq!(jpeg, payload.as_slice());
+    }
+
+    #[test]
+    fn roundtrip_cursor_packet() {
+        let pkt = encode_cursor_packet(0.25, 0.75, true, true);
+        let (x, y, vis, click) = decode_cursor_packet(&pkt).expect("valid cursor");
+        assert!((x - 0.25).abs() < 0.001);
+        assert!((y - 0.75).abs() < 0.001);
+        assert!(vis);
+        assert!(click);
     }
 
     #[test]

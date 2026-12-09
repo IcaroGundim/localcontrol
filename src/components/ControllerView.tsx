@@ -41,7 +41,8 @@ interface ControllerViewProps {
 }
 
 const MIRROR_QUALITY_PRESETS = [
-  { id: "fast", label: "Fluida (45% • 35 FPS)", quality: 45, max_width: 1280, max_fps: 35 },
+  { id: "ultra", label: "Ultra (50% • 60 FPS)", quality: 50, max_width: 1280, max_fps: 60 },
+  { id: "fast", label: "Fluida (55% • 45 FPS)", quality: 55, max_width: 1280, max_fps: 45 },
   {
     id: "balanced",
     label: "Balanceada (65% • 30 FPS)",

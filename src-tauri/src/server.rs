@@ -14,17 +14,17 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering},
     Arc,
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, oneshot, watch, Mutex, RwLock};
 use uuid::Uuid;
 
-use crate::capture::{list_monitors, CaptureBuffers, MonitorCapturer};
+use crate::capture::{list_monitors, spawn_capture_pipeline};
 use crate::config::{current_os_name, AppConfig};
 use crate::input::{read_clipboard_text, write_clipboard_text, InputCommand, InputController};
 use crate::local_relay::LocalFrameRelay;
 use crate::protocol::{
-    encode_video_frame, now_ms, ActiveHostSession, ActiveMirrorSession, ClientMsg, DeviceHttpInfo,
+    now_ms, ActiveHostSession, ActiveMirrorSession, ClientMsg, DeviceHttpInfo,
     IncomingControlRequest, ServerMsg, APP_VERSION,
 };
 
@@ -327,7 +327,7 @@ async fn handle_incoming_mirror_session(
     while let Some(Ok(msg)) = ws_rx.next().await {
         match msg {
             Message::Binary(bytes) => {
-                state.relay.push_frame(bytes.to_vec());
+                state.relay.push_packet(bytes.to_vec());
             }
             Message::Text(txt) => {
                 if let Ok(cmd) = serde_json::from_str::<ClientMsg>(&txt) {
@@ -431,67 +431,15 @@ async fn handle_incoming_control_session(
     let (frame_tx, mut frame_rx) = watch::channel((0u64, Vec::<u8>::new()));
     let (ctrl_reply_tx, mut ctrl_reply_rx) = mpsc::channel::<ServerMsg>(16);
 
-    {
-        let active_monitor = active_monitor.clone();
-        let quality = quality.clone();
-        let max_width = max_width.clone();
-        let max_fps = max_fps.clone();
-        let force_keyframe = force_keyframe.clone();
-        let capture_running = capture_running.clone();
-
-        std::thread::spawn(move || {
-            let mut capturer = MonitorCapturer::new();
-            let mut bufs = CaptureBuffers::new();
-            let mut last_hash: Option<u64> = None;
-            let mut seq: u64 = 0;
-            let mut last_sent = Instant::now() - Duration::from_secs(2);
-
-            while capture_running.load(Ordering::Relaxed) {
-                let tick_start = Instant::now();
-                let fps = max_fps.load(Ordering::Relaxed).clamp(5, 60) as u64;
-                let frame_budget = Duration::from_millis(1000 / fps);
-                let mon_idx = active_monitor.load(Ordering::Relaxed);
-                let q = quality.load(Ordering::Relaxed);
-                let mw = max_width.load(Ordering::Relaxed);
-                let forced = force_keyframe.swap(false, Ordering::Relaxed)
-                    || last_sent.elapsed() >= Duration::from_millis(1000);
-
-                match capturer.capture_next_jpeg(
-                    mon_idx,
-                    q,
-                    mw,
-                    last_hash,
-                    forced,
-                    frame_budget,
-                    &mut bufs,
-                ) {
-                    Ok(Some(frame)) => {
-                        last_hash = Some(frame.hash);
-                        seq += 1;
-                        last_sent = Instant::now();
-                        let packet = encode_video_frame(
-                            mon_idx as u16,
-                            frame.width,
-                            frame.height,
-                            seq,
-                            &frame.jpeg,
-                        );
-                        let _ = frame_tx.send((seq, packet));
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        tracing::warn!("Captura falhou temporariamente: {err}");
-                        std::thread::sleep(Duration::from_millis(120));
-                    }
-                }
-
-                let elapsed = tick_start.elapsed();
-                if elapsed < frame_budget {
-                    std::thread::sleep(frame_budget - elapsed);
-                }
-            }
-        });
-    }
+    spawn_capture_pipeline(
+        capture_running.clone(),
+        active_monitor.clone(),
+        quality.clone(),
+        max_width.clone(),
+        max_fps.clone(),
+        force_keyframe.clone(),
+        frame_tx,
+    );
 
     let monitors_shared = Arc::new(RwLock::new(monitors));
 
