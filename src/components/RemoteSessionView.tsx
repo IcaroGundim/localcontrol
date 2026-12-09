@@ -236,13 +236,20 @@ export function RemoteSessionView({
     }
     e.preventDefault();
     e.stopPropagation();
+
+    const altGraph = e.getModifierState("AltGraph");
+    if (e.key === "AltGraph" || (altGraph && e.code === "AltRight")) {
+      return;
+    }
+    const isAltGrChar = altGraph && e.key.length === 1;
+
     onSendMsg({
       type: "key_event",
       code: e.code,
       key: e.key,
       down,
-      ctrl: e.ctrlKey,
-      alt: e.altKey,
+      ctrl: isAltGrChar ? false : e.ctrlKey,
+      alt: isAltGrChar ? false : e.altKey,
       shift: e.shiftKey,
       meta: e.metaKey,
     });

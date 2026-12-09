@@ -37,6 +37,26 @@ pub enum InputCommand {
     },
 }
 
+#[derive(Default)]
+struct HeldModifiers {
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    meta: bool,
+}
+
+impl HeldModifiers {
+    fn update_for_modifier_key(&mut self, key: Key, down: bool) {
+        match key {
+            Key::Shift => self.shift = down,
+            Key::Control => self.ctrl = down,
+            Key::Alt => self.alt = down,
+            Key::Meta => self.meta = down,
+            _ => {}
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct InputController {
     tx: SyncSender<InputCommand>,
@@ -53,6 +73,7 @@ impl InputController {
                     return;
                 }
             };
+            let mut held = HeldModifiers::default();
 
             while let Ok(cmd) = rx.recv() {
                 match cmd {
@@ -111,15 +132,25 @@ impl InputController {
                         down,
                         ctrl,
                         alt,
-                        shift: _,
+                        shift,
                         meta,
                     } => {
-                        handle_key_event(&mut enigo, &code, &key, down, ctrl || alt || meta);
+                        handle_key_event(
+                            &mut enigo,
+                            &mut held,
+                            &code,
+                            &key,
+                            down,
+                            ctrl,
+                            alt,
+                            shift,
+                            meta,
+                        );
                     }
                     InputCommand::Combo { keys } => {
                         let mapped: Vec<Key> = keys
                             .iter()
-                            .filter_map(|k| map_code_or_name_to_key(k))
+                            .filter_map(|k| map_code_or_name_to_key(k).or_else(|| map_alphanum_key(k)))
                             .collect();
                         for k in &mapped {
                             let _ = enigo.key(*k, Direction::Press);
@@ -149,44 +180,124 @@ pub fn norm_to_monitor_coords(x_norm: f64, y_norm: f64, monitor: &MonitorInfo) -
     (px, py)
 }
 
-fn handle_key_event(enigo: &mut Enigo, code: &str, key: &str, down: bool, has_shortcut_mod: bool) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeyAction {
+    SpecialKey(Key),
+    ShortcutKey(Key),
+    UnicodeText(char),
+    Ignore,
+}
+
+fn classify_key_action(
+    code: &str,
+    key: &str,
+    ctrl: bool,
+    alt: bool,
+    meta: bool,
+) -> KeyAction {
+    if key == "Dead" || key == "AltGraph" || key == "Process" {
+        return KeyAction::Ignore;
+    }
+
+    if let Some(mapped) = map_code_or_name_to_key(code) {
+        return KeyAction::SpecialKey(mapped);
+    }
+
+    let has_shortcut_mod = ctrl || alt || meta;
+    if has_shortcut_mod {
+        if let Some(mapped) = map_alphanum_key(code) {
+            return KeyAction::ShortcutKey(mapped);
+        }
+        let mut chars = key.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            if let Some(mapped) = map_char_shortcut_key(ch) {
+                return KeyAction::ShortcutKey(mapped);
+            }
+        }
+        return KeyAction::Ignore;
+    }
+
+    // Printable characters (@, !, ç, á, ã, é, etc.) are injected directly via Unicode text
+    // so they work identically across ABNT2, US, and US-International keyboard layouts.
+    let mut chars = key.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next()) {
+        if !ch.is_control() {
+            return KeyAction::UnicodeText(ch);
+        }
+    }
+
+    if let Some(mapped) = map_alphanum_key(code) {
+        return KeyAction::ShortcutKey(mapped);
+    }
+
+    KeyAction::Ignore
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_key_event(
+    enigo: &mut Enigo,
+    held: &mut HeldModifiers,
+    code: &str,
+    key: &str,
+    down: bool,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    meta: bool,
+) {
     let dir = if down {
         Direction::Press
     } else {
         Direction::Release
     };
 
-    if let Some(mapped) = map_code_or_name_to_key(code) {
-        let _ = enigo.key(mapped, dir);
-        return;
-    }
-
-    if has_shortcut_mod {
-        if let Some(mapped) = map_alphanum_key(code) {
+    match classify_key_action(code, key, ctrl, alt, meta) {
+        KeyAction::SpecialKey(mapped) => {
+            held.update_for_modifier_key(mapped, down);
             let _ = enigo.key(mapped, dir);
-            return;
         }
-    }
-
-    // For normal printable characters (supports Portuguese accents like ç, ã, é, etc.)
-    let mut chars = key.chars();
-    if let (Some(ch), None) = (chars.next(), chars.next()) {
-        if !ch.is_control() {
-            if has_shortcut_mod {
-                if let Some(mapped) = map_char_shortcut_key(ch) {
-                    let _ = enigo.key(mapped, dir);
-                    return;
-                }
-            }
-            if down {
-                let _ = enigo.key(Key::Unicode(ch), Direction::Click);
-            }
-            return;
+        KeyAction::ShortcutKey(mapped) => {
+            let _ = enigo.key(mapped, dir);
         }
-    }
+        KeyAction::UnicodeText(ch) => {
+            if !down {
+                return;
+            }
+            // Temporarily release held modifiers (e.g., Shift for '@'/'!', or synthetic Ctrl+Alt from AltGr)
+            // so Windows KEYEVENTF_UNICODE inserts the exact character without modifier interference.
+            let was_shift = held.shift;
+            let was_ctrl = held.ctrl;
+            let was_alt = held.alt;
+            let was_meta = held.meta;
 
-    if let Some(mapped) = map_alphanum_key(code) {
-        let _ = enigo.key(mapped, dir);
+            if was_shift {
+                let _ = enigo.key(Key::Shift, Direction::Release);
+            }
+            if was_ctrl {
+                let _ = enigo.key(Key::Control, Direction::Release);
+                held.ctrl = false;
+            }
+            if was_alt {
+                let _ = enigo.key(Key::Alt, Direction::Release);
+                held.alt = false;
+            }
+            if was_meta {
+                let _ = enigo.key(Key::Meta, Direction::Release);
+                held.meta = false;
+            }
+
+            let mut utf8 = [0u8; 4];
+            let s = ch.encode_utf8(&mut utf8);
+            let _ = enigo.text(s);
+
+            if was_shift && shift {
+                let _ = enigo.key(Key::Shift, Direction::Press);
+                held.shift = true;
+            } else {
+                held.shift = false;
+            }
+        }
+        KeyAction::Ignore => {}
     }
 }
 
@@ -333,5 +444,33 @@ mod tests {
         assert_eq!(map_code_or_name_to_key("Enter"), Some(Key::Return));
         assert_eq!(map_code_or_name_to_key("ControlLeft"), Some(Key::Control));
         assert_eq!(map_code_or_name_to_key("F5"), Some(Key::F5));
+    }
+
+    #[test]
+    fn classifies_special_and_accented_characters_as_unicode_text() {
+        assert_eq!(
+            classify_key_action("Digit2", "@", false, false, false),
+            KeyAction::UnicodeText('@')
+        );
+        assert_eq!(
+            classify_key_action("Digit1", "!", false, false, false),
+            KeyAction::UnicodeText('!')
+        );
+        assert_eq!(
+            classify_key_action("Semicolon", "ç", false, false, false),
+            KeyAction::UnicodeText('ç')
+        );
+        assert_eq!(
+            classify_key_action("KeyA", "á", false, false, false),
+            KeyAction::UnicodeText('á')
+        );
+        assert_eq!(
+            classify_key_action("Quote", "Dead", false, false, false),
+            KeyAction::Ignore
+        );
+        assert_eq!(
+            classify_key_action("KeyC", "c", true, false, false),
+            KeyAction::ShortcutKey(map_alphanum_key("KeyC").unwrap())
+        );
     }
 }

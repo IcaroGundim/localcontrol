@@ -1,7 +1,7 @@
 {
   "name": "localcontrol",
   "private": true,
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Controle remoto de computadores na rede local estilo LocalSend, em Rust + React + TypeScript",
   "type": "module",
   "scripts": {
