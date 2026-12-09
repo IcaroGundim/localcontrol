@@ -15,11 +15,11 @@ import {
   onMirrorSessionChanged,
   onPeersUpdated,
   onUpdateProgress,
+  openLocalRelaySocket,
   probeManualPeer,
   readLocalClipboard,
   refreshDiscovery,
   regeneratePin,
-  registerMirrorChannel,
   respondControlRequest,
   sendRemoteMsg,
   startMirrorToPeer,
@@ -27,6 +27,7 @@ import {
   terminateMirrorSession,
   updateConfig,
   writeLocalClipboard,
+  type LocalRelayHandle,
 } from "./api";
 import { ApprovalModal } from "./components/ApprovalModal";
 import { ControlledView } from "./components/ControlledView";
@@ -44,6 +45,7 @@ import type {
   ActiveHostSession,
   ActiveMirrorSession,
   AppConfig,
+  ClientMsg,
   IncomingControlRequest,
   MonitorInfo,
   ParsedVideoFrame,
@@ -64,7 +66,7 @@ interface ActiveRemoteState {
 
 export default function App() {
   const [config, setConfig] = useState<AppConfig | null>(null);
-  const [appVersion, setAppVersion] = useState("0.1.0");
+  const [appVersion, setAppVersion] = useState("0.1.2");
   const [localIps, setLocalIps] = useState<string[]>([]);
   const [peers, setPeers] = useState<PeerInfo[]>([]);
   const [tab, setTab] = useState<ActiveTab>("controller");
@@ -88,9 +90,12 @@ export default function App() {
     useState<MirrorSendingState | null>(null);
   const [rttMs, setRttMs] = useState<number | null>(null);
 
-  // Remote viewer frame buffer
-  const latestFrameRef = useRef<ParsedVideoFrame | null>(null);
-  const [frameVersion, setFrameVersion] = useState(0);
+  // Imperative frame distribution + local loopback relay (zero React re-renders per frame)
+  const frameListenersRef = useRef<Set<(frame: ParsedVideoFrame) => void>>(
+    new Set(),
+  );
+  const relayRef = useRef<LocalRelayHandle | null>(null);
+  const latestResolutionRef = useRef<string>("");
   const frameCountWindowRef = useRef(0);
   const byteCountWindowRef = useRef(0);
   const [stats, setStats] = useState<RemoteSessionStats>({
@@ -98,10 +103,6 @@ export default function App() {
     kbps: 0,
     resolution: "",
   });
-
-  // Incoming mirror viewer frame buffer (Destination PC)
-  const latestMirrorFrameRef = useRef<ParsedVideoFrame | null>(null);
-  const [mirrorFrameVersion, setMirrorFrameVersion] = useState(0);
 
   // In-app updater state
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
@@ -112,16 +113,28 @@ export default function App() {
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
 
+  const subscribeFrames = useCallback(
+    (cb: (frame: ParsedVideoFrame) => void) => {
+      frameListenersRef.current.add(cb);
+      return () => {
+        frameListenersRef.current.delete(cb);
+      };
+    },
+    [],
+  );
+
+  const sendFastMsg = useCallback((msg: ClientMsg) => {
+    const sent = relayRef.current?.sendMsg(msg) ?? false;
+    if (!sent) {
+      void sendRemoteMsg(msg);
+    }
+  }, []);
+
   useEffect(() => {
     let mounted = true;
     const unlisteners: Array<() => void> = [];
 
     (async () => {
-      await registerMirrorChannel((frame) => {
-        latestMirrorFrameRef.current = frame;
-        setMirrorFrameVersion((v) => (v + 1) % 1_000_000);
-      });
-
       const [selfInfo, initialPeers, hostSession, mirrorSession] =
         await Promise.all([
           getSelfInfo(),
@@ -140,7 +153,18 @@ export default function App() {
         setTab("controlled");
       }
 
-      // Quietly check GitHub Releases for updates on startup
+      relayRef.current = openLocalRelaySocket(
+        selfInfo.relay_port,
+        (frame) => {
+          frameCountWindowRef.current += 1;
+          byteCountWindowRef.current += frame.jpeg.byteLength;
+          latestResolutionRef.current = `${frame.width}x${frame.height}`;
+          for (const listener of frameListenersRef.current) {
+            listener(frame);
+          }
+        },
+      );
+
       checkAppUpdate()
         .then((info) => {
           if (mounted) setUpdateInfo(info);
@@ -167,7 +191,6 @@ export default function App() {
       unlisteners.push(
         await onMirrorSessionChanged((sess) => {
           if (mounted) {
-            if (!sess) latestMirrorFrameRef.current = null;
             setActiveMirrorSession(sess);
           }
         }),
@@ -190,7 +213,9 @@ export default function App() {
               );
               break;
             case "connected":
-              latestFrameRef.current = null;
+              latestResolutionRef.current = "";
+              frameCountWindowRef.current = 0;
+              byteCountWindowRef.current = 0;
               setConnectingPeer(null);
               setConnectionStatusText(null);
               setControllerError(null);
@@ -238,7 +263,7 @@ export default function App() {
               setRemoteSession(null);
               setMirrorSending(null);
               setRttMs(null);
-              latestFrameRef.current = null;
+              latestResolutionRef.current = "";
               if (
                 evt.reason &&
                 evt.reason !== "Você desconectou da sessão."
@@ -253,6 +278,7 @@ export default function App() {
 
     return () => {
       mounted = false;
+      relayRef.current?.close();
       for (const unlisten of unlisteners) {
         unlisten();
       }
@@ -262,11 +288,10 @@ export default function App() {
   useEffect(() => {
     if (!remoteSession) return;
     const timer = setInterval(() => {
-      const f = latestFrameRef.current;
       setStats({
         fps: frameCountWindowRef.current,
         kbps: Math.round(byteCountWindowRef.current / 1024),
-        resolution: f ? `${f.width}x${f.height}` : "",
+        resolution: latestResolutionRef.current,
       });
       frameCountWindowRef.current = 0;
       byteCountWindowRef.current = 0;
@@ -306,20 +331,12 @@ export default function App() {
           pin,
         });
       } else {
-        await connectToPeer(
-          {
-            ip: peer.ip,
-            port: peer.port,
-            alias: peer.alias,
-            pin,
-          },
-          (frame) => {
-            latestFrameRef.current = frame;
-            frameCountWindowRef.current += 1;
-            byteCountWindowRef.current += frame.jpeg.byteLength;
-            setFrameVersion((v) => (v + 1) % 1_000_000);
-          },
-        );
+        await connectToPeer({
+          ip: peer.ip,
+          port: peer.port,
+          alias: peer.alias,
+          pin,
+        });
       }
     } catch (err) {
       setConnectingPeer(null);
@@ -605,7 +622,6 @@ export default function App() {
         />
       )}
 
-      {/* Remote Control Session Viewport (Controller controlling remote PC) */}
       {remoteSession && (
         <RemoteSessionView
           alias={remoteSession.alias}
@@ -613,28 +629,25 @@ export default function App() {
           activeMonitor={remoteSession.activeMonitor}
           allowInput={remoteSession.allowInput}
           rttMs={rttMs}
-          latestFrameRef={latestFrameRef}
-          frameVersion={frameVersion}
+          subscribeFrames={subscribeFrames}
           stats={stats}
-          onSendMsg={sendRemoteMsg}
+          onSendMsg={sendFastMsg}
           onDisconnect={disconnectRemote}
           onSendLocalClipboard={async () => {
             const text = await readLocalClipboard();
-            await sendRemoteMsg({ type: "set_clipboard", text });
+            sendFastMsg({ type: "set_clipboard", text });
           }}
           onPullRemoteClipboard={async () => {
-            await sendRemoteMsg({ type: "get_clipboard" });
+            sendFastMsg({ type: "get_clipboard" });
           }}
         />
       )}
 
-      {/* Incoming Mirror Viewer (Destination PC viewing Presenter's screen) */}
       {activeMirrorSession && (
         <MirrorViewerView
           presenterAlias={activeMirrorSession.presenter_alias}
           presenterIp={activeMirrorSession.presenter_ip}
-          latestFrameRef={latestMirrorFrameRef}
-          frameVersion={mirrorFrameVersion}
+          subscribeFrames={subscribeFrames}
           onCloseMirror={terminateMirrorSession}
         />
       )}

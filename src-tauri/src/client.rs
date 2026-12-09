@@ -5,14 +5,13 @@ use std::sync::{
     Arc,
 };
 use std::time::{Duration, Instant};
-use tauri::{
-    ipc::{Channel, InvokeResponseBody},
-    AppHandle, Emitter,
-};
-use tokio::sync::{mpsc, Mutex};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tauri::{AppHandle, Emitter};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch, Mutex};
+use tokio_tungstenite::{client_async, tungstenite::Message, WebSocketStream};
 
-use crate::capture::{capture_monitor_jpeg, list_monitors, CaptureBuffers};
+use crate::capture::{list_monitors, CaptureBuffers, MonitorCapturer};
+use crate::local_relay::LocalFrameRelay;
 use crate::protocol::{encode_video_frame, now_ms, ClientMsg, MonitorInfo, ServerMsg};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,16 +58,33 @@ pub struct ClientSessionHandle {
     pub stop_tx: mpsc::Sender<()>,
 }
 
+async fn connect_ws_nodelay(
+    ip: &str,
+    port: u16,
+) -> Result<WebSocketStream<TcpStream>, String> {
+    let addr = format!("{ip}:{port}");
+    let stream = tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(&addr))
+        .await
+        .map_err(|_| format!("Tempo esgotado ao conectar em {addr}"))?
+        .map_err(|e| format!("Falha ao conectar em {addr}: {e}"))?;
+    let _ = stream.set_nodelay(true);
+    let url = format!("ws://{addr}/ws");
+    let (ws, _) = client_async(&url, stream)
+        .await
+        .map_err(|e| format!("Falha no WebSocket {url}: {e}"))?;
+    Ok(ws)
+}
+
 pub async fn start_controller_session(
     app: AppHandle,
     client_slot: Arc<Mutex<Option<ClientSessionHandle>>>,
+    relay: LocalFrameRelay,
     my_device_id: String,
     my_alias: String,
     target_ip: String,
     target_port: u16,
     target_alias: String,
     pin: Option<String>,
-    frame_channel: Channel<InvokeResponseBody>,
 ) -> Result<(), String> {
     stop_controller_session(&client_slot).await;
 
@@ -80,12 +96,7 @@ pub async fn start_controller_session(
         },
     );
 
-    let url = format!("ws://{target_ip}:{target_port}/ws");
-    let (ws_stream, _) = tokio::time::timeout(Duration::from_secs(6), connect_async(&url))
-        .await
-        .map_err(|_| format!("Tempo esgotado ao conectar em {target_ip}:{target_port}"))?
-        .map_err(|e| format!("Falha ao conectar em {url}: {e}"))?;
-
+    let ws_stream = connect_ws_nodelay(&target_ip, target_port).await?;
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
     let hello = ClientMsg::Hello {
@@ -145,7 +156,7 @@ pub async fn start_controller_session(
                 incoming = ws_rx.next() => {
                     match incoming {
                         Some(Ok(Message::Binary(bytes))) => {
-                            let _ = frame_channel.send(InvokeResponseBody::Raw(bytes.to_vec()));
+                            relay.push_frame(bytes.to_vec());
                         }
                         Some(Ok(Message::Text(txt))) => {
                             if let Ok(msg) = serde_json::from_str::<ServerMsg>(&txt) {
@@ -248,12 +259,7 @@ pub async fn start_mirror_session(
         },
     );
 
-    let url = format!("ws://{target_ip}:{target_port}/ws");
-    let (ws_stream, _) = tokio::time::timeout(Duration::from_secs(6), connect_async(&url))
-        .await
-        .map_err(|_| format!("Tempo esgotado ao conectar em {target_ip}:{target_port}"))?
-        .map_err(|e| format!("Falha ao conectar em {url}: {e}"))?;
-
+    let ws_stream = connect_ws_nodelay(&target_ip, target_port).await?;
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
     let hello = ClientMsg::Hello {
@@ -290,7 +296,8 @@ pub async fn start_mirror_session(
         let max_width = Arc::new(AtomicU32::new(default_max_width));
         let max_fps = Arc::new(AtomicU8::new(default_max_fps));
         let force_keyframe = Arc::new(AtomicBool::new(true));
-        let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(3);
+        let (frame_tx, mut frame_rx) = watch::channel((0u64, Vec::<u8>::new()));
+        let mut last_sent_seq = 0u64;
 
         loop {
             tokio::select! {
@@ -310,10 +317,19 @@ pub async fn start_mirror_session(
                         }
                     }
                 }
-                Some(packet) = frame_rx.recv() => {
-                    if ws_tx.send(Message::Binary(packet.into())).await.is_err() {
-                        disconnect_reason = "Falha ao enviar quadros de espelhamento.".to_string();
-                        break;
+                res = frame_rx.changed() => {
+                    if res.is_ok() {
+                        let (seq, packet) = {
+                            let borrowed = frame_rx.borrow_and_update();
+                            (borrowed.0, borrowed.1.clone())
+                        };
+                        if seq != last_sent_seq && !packet.is_empty() {
+                            last_sent_seq = seq;
+                            if ws_tx.send(Message::Binary(packet.into())).await.is_err() {
+                                disconnect_reason = "Falha ao enviar quadros de espelhamento.".to_string();
+                                break;
+                            }
+                        }
                     }
                 }
                 Some(cmd) = out_rx.recv() => {
@@ -369,6 +385,7 @@ pub async fn start_mirror_session(
                                             let ftx = frame_tx.clone();
 
                                             std::thread::spawn(move || {
+                                                let mut capturer = MonitorCapturer::new();
                                                 let mut bufs = CaptureBuffers::new();
                                                 let mut last_hash: Option<u64> = None;
                                                 let mut seq: u64 = 0;
@@ -384,7 +401,15 @@ pub async fn start_mirror_session(
                                                     let forced = fk.swap(false, Ordering::Relaxed)
                                                         || last_sent.elapsed() >= Duration::from_millis(1000);
 
-                                                    match capture_monitor_jpeg(mon_idx, qual, width, last_hash, forced, &mut bufs) {
+                                                    match capturer.capture_next_jpeg(
+                                                        mon_idx,
+                                                        qual,
+                                                        width,
+                                                        last_hash,
+                                                        forced,
+                                                        frame_budget,
+                                                        &mut bufs,
+                                                    ) {
                                                         Ok(Some(frame)) => {
                                                             last_hash = Some(frame.hash);
                                                             seq += 1;
@@ -396,10 +421,10 @@ pub async fn start_mirror_session(
                                                                 seq,
                                                                 &frame.jpeg,
                                                             );
-                                                            let _ = ftx.try_send(packet);
+                                                            let _ = ftx.send((seq, packet));
                                                         }
                                                         Ok(None) => {}
-                                                        Err(_) => std::thread::sleep(Duration::from_millis(150)),
+                                                        Err(_) => std::thread::sleep(Duration::from_millis(120)),
                                                     }
 
                                                     let elapsed = tick_start.elapsed();

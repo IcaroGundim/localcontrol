@@ -1,6 +1,6 @@
 [package]
 name = "localcontrol"
-version = "0.1.1"
+version = "0.1.2"
 description = "Controle remoto de computadores na rede local estilo LocalSend"
 authors = ["LocalControl"]
 edition = "2021"
@@ -24,7 +24,7 @@ socket2 = { version = "0.6", features = ["all"] }
 local-ip-address = "0.6"
 xcap = "0.9"
 enigo = "0.6"
-jpeg-encoder = "0.7"
+jpeg-encoder = { version = "0.7", features = ["simd"] }
 arboard = { version = "3.7", default-features = false }
 uuid = { version = "1", features = ["v4"] }
 hostname = "0.4"

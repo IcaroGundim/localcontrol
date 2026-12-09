@@ -1,5 +1,7 @@
-use jpeg_encoder::{ColorType, Encoder};
-use xcap::Monitor;
+use jpeg_encoder::{ChromaSubsamplingMethod, ColorType, Encoder, SamplingFactor};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::Duration;
+use xcap::{Frame, Monitor, VideoRecorder, VideoRecorderOptions};
 
 use crate::protocol::MonitorInfo;
 
@@ -31,44 +33,197 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
     Ok(result)
 }
 
-/// Reusable scratch buffers to minimize per-frame heap allocations during streaming.
+/// Reusable scratch buffers to avoid per-frame allocations during high-FPS encoding.
 pub struct CaptureBuffers {
     rgb: Vec<u8>,
     jpeg: Vec<u8>,
+    x_map: Vec<usize>,
+    cached_src_w: u32,
+    cached_dst_w: u32,
 }
 
 impl CaptureBuffers {
     pub fn new() -> Self {
         Self {
-            rgb: Vec::with_capacity(1920 * 1080 * 3),
-            jpeg: Vec::with_capacity(256 * 1024),
+            rgb: Vec::with_capacity(1280 * 720 * 3),
+            jpeg: Vec::with_capacity(192 * 1024),
+            x_map: Vec::new(),
+            cached_src_w: 0,
+            cached_dst_w: 0,
         }
     }
 }
 
-pub fn capture_monitor_jpeg(
-    monitor_idx: usize,
+/// High-throughput capturer that caches the active `Monitor` handle and prefers
+/// hardware DXGI Desktop Duplication (`VideoRecorder`), with transparent GDI fallback.
+pub struct MonitorCapturer {
+    current_idx: Option<usize>,
+    monitor: Option<Monitor>,
+    dxgi: Option<(VideoRecorder, Receiver<Frame>)>,
+    dxgi_failed: bool,
+    last_raw: Option<(u32, u32, Vec<u8>)>,
+}
+
+impl MonitorCapturer {
+    pub fn new() -> Self {
+        Self {
+            current_idx: None,
+            monitor: None,
+            dxgi: None,
+            dxgi_failed: false,
+            last_raw: None,
+        }
+    }
+
+    fn stop_dxgi(&mut self) {
+        if let Some((recorder, _rx)) = self.dxgi.take() {
+            let _ = recorder.stop();
+        }
+    }
+
+    fn ensure_monitor(&mut self, monitor_idx: usize) -> Result<(), String> {
+        if self.current_idx == Some(monitor_idx) && self.monitor.is_some() {
+            return Ok(());
+        }
+
+        self.stop_dxgi();
+        self.last_raw = None;
+        self.dxgi_failed = false;
+
+        let monitors = Monitor::all().map_err(|e| format!("Erro ao acessar monitores: {e}"))?;
+        if monitors.is_empty() {
+            return Err("Nenhum monitor encontrado".to_string());
+        }
+        let idx = monitor_idx.min(monitors.len() - 1);
+        let mon = monitors.into_iter().nth(idx).unwrap();
+
+        if let Ok((recorder, rx)) =
+            mon.video_recorder_with_options(VideoRecorderOptions::default().fps(60))
+        {
+            if recorder.start().is_ok() {
+                self.dxgi = Some((recorder, rx));
+            } else {
+                self.dxgi_failed = true;
+            }
+        } else {
+            self.dxgi_failed = true;
+        }
+
+        self.monitor = Some(mon);
+        self.current_idx = Some(idx);
+        Ok(())
+    }
+
+    /// Captures and JPEG-encodes the next frame, using `wait_budget` when DXGI is idle.
+    pub fn capture_next_jpeg(
+        &mut self,
+        monitor_idx: usize,
+        quality: u8,
+        max_width: u32,
+        last_hash: Option<u64>,
+        force_keyframe: bool,
+        wait_budget: Duration,
+        bufs: &mut CaptureBuffers,
+    ) -> Result<Option<CapturedFrame>, String> {
+        self.ensure_monitor(monitor_idx)?;
+
+        if let Some((_recorder, rx)) = &self.dxgi {
+            let timeout = if force_keyframe {
+                Duration::from_millis(8)
+            } else {
+                wait_budget.min(Duration::from_millis(30))
+            };
+
+            match rx.recv_timeout(timeout) {
+                Ok(mut frame) => {
+                    // Drain any queued newer frame so we always encode the freshest image
+                    while let Ok(newer) = rx.try_recv() {
+                        frame = newer;
+                    }
+                    let res = encode_rgba_frame(
+                        &frame.raw,
+                        frame.width,
+                        frame.height,
+                        quality,
+                        max_width,
+                        last_hash,
+                        force_keyframe,
+                        bufs,
+                    )?;
+                    self.last_raw = Some((frame.width, frame.height, frame.raw));
+                    return Ok(res);
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if force_keyframe {
+                        if let Some((w, h, ref raw)) = self.last_raw {
+                            return encode_rgba_frame(
+                                raw,
+                                w,
+                                h,
+                                quality,
+                                max_width,
+                                last_hash,
+                                true,
+                                bufs,
+                            );
+                        }
+                        // First frame before DXGI emits: fall through once to capture_image()
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.stop_dxgi();
+                    self.dxgi_failed = true;
+                }
+            }
+        }
+
+        // Fallback (non-DXGI environments or initial keyframe before first DXGI update)
+        let monitor = self
+            .monitor
+            .as_ref()
+            .ok_or_else(|| "Monitor não inicializado".to_string())?;
+        let img = monitor
+            .capture_image()
+            .map_err(|e| format!("Erro ao capturar tela: {e}"))?;
+
+        let src_w = img.width();
+        let src_h = img.height();
+        let raw = img.into_raw();
+        let res = encode_rgba_frame(
+            &raw,
+            src_w,
+            src_h,
+            quality,
+            max_width,
+            last_hash,
+            force_keyframe,
+            bufs,
+        )?;
+        if self.dxgi.is_some() {
+            self.last_raw = Some((src_w, src_h, raw));
+        }
+        Ok(res)
+    }
+}
+
+impl Drop for MonitorCapturer {
+    fn drop(&mut self) {
+        self.stop_dxgi();
+    }
+}
+
+fn encode_rgba_frame(
+    raw: &[u8],
+    src_w: u32,
+    src_h: u32,
     quality: u8,
     max_width: u32,
     last_hash: Option<u64>,
     force_keyframe: bool,
     bufs: &mut CaptureBuffers,
 ) -> Result<Option<CapturedFrame>, String> {
-    let monitors = Monitor::all().map_err(|e| format!("Erro ao acessar monitores: {e}"))?;
-    if monitors.is_empty() {
-        return Err("Nenhum monitor encontrado".to_string());
-    }
-    let idx = monitor_idx.min(monitors.len() - 1);
-    let monitor = &monitors[idx];
-
-    let img = monitor
-        .capture_image()
-        .map_err(|e| format!("Erro ao capturar tela: {e}"))?;
-
-    let src_w = img.width();
-    let src_h = img.height();
-    let raw = img.as_raw();
-
     if src_w == 0 || src_h == 0 || raw.len() < (src_w as usize * src_h as usize * 4) {
         return Err("Imagem capturada inválida".to_string());
     }
@@ -79,14 +234,34 @@ pub fn capture_monitor_jpeg(
     }
 
     let (dst_w, dst_h) = compute_scaled_dimensions(src_w, src_h, max_width);
-    rgba_to_scaled_rgb(raw, src_w, src_h, dst_w, dst_h, &mut bufs.rgb);
-
     bufs.jpeg.clear();
+
     let clamped_quality = quality.clamp(25, 95);
-    let encoder = Encoder::new(&mut bufs.jpeg, clamped_quality);
-    encoder
-        .encode(&bufs.rgb, dst_w as u16, dst_h as u16, ColorType::Rgb)
-        .map_err(|e| format!("Erro ao codificar JPEG: {e}"))?;
+    let mut encoder = Encoder::new(&mut bufs.jpeg, clamped_quality);
+    encoder.set_sampling_factor(SamplingFactor::R_4_2_0);
+    encoder.set_chroma_subsampling_method(ChromaSubsamplingMethod::Nearest);
+
+    if src_w == dst_w && src_h == dst_h {
+        // Zero-copy encode directly from RGBA buffer (alpha ignored by encoder)
+        encoder
+            .encode(raw, dst_w as u16, dst_h as u16, ColorType::Rgba)
+            .map_err(|e| format!("Erro ao codificar JPEG: {e}"))?;
+    } else {
+        rgba_to_scaled_rgb_cached(
+            raw,
+            src_w,
+            src_h,
+            dst_w,
+            dst_h,
+            &mut bufs.rgb,
+            &mut bufs.x_map,
+            &mut bufs.cached_src_w,
+            &mut bufs.cached_dst_w,
+        );
+        encoder
+            .encode(&bufs.rgb, dst_w as u16, dst_h as u16, ColorType::Rgb)
+            .map_err(|e| format!("Erro ao codificar JPEG: {e}"))?;
+    }
 
     Ok(Some(CapturedFrame {
         width: dst_w,
@@ -119,44 +294,41 @@ pub fn fast_sample_hash(rgba: &[u8]) -> u64 {
     hash
 }
 
-/// Converts RGBA to RGB while downscaling with fast nearest-box sampling when needed.
-pub fn rgba_to_scaled_rgb(
+fn rgba_to_scaled_rgb_cached(
     rgba: &[u8],
     src_w: u32,
     src_h: u32,
     dst_w: u32,
     dst_h: u32,
     out_rgb: &mut Vec<u8>,
+    x_map: &mut Vec<usize>,
+    cached_src_w: &mut u32,
+    cached_dst_w: &mut u32,
 ) {
+    if *cached_src_w != src_w || *cached_dst_w != dst_w || x_map.len() != dst_w as usize {
+        x_map.clear();
+        let x_ratio = ((src_w as u64) << 16) / (dst_w as u64);
+        for dx in 0..dst_w {
+            x_map.push((((dx as u64 * x_ratio) >> 16) as usize) * 4);
+        }
+        *cached_src_w = src_w;
+        *cached_dst_w = dst_w;
+    }
+
     let total = dst_w as usize * dst_h as usize * 3;
     out_rgb.resize(total, 0);
 
-    if src_w == dst_w && src_h == dst_h {
-        let mut o = 0;
-        for px in rgba.chunks_exact(4) {
-            out_rgb[o] = px[0];
-            out_rgb[o + 1] = px[1];
-            out_rgb[o + 2] = px[2];
-            o += 3;
-        }
-        return;
-    }
-
-    let x_ratio = ((src_w as u64) << 16) / (dst_w as u64);
     let y_ratio = ((src_h as u64) << 16) / (dst_h as u64);
     let src_stride = src_w as usize * 4;
+    let dst_row_bytes = dst_w as usize * 3;
 
-    let mut out_idx = 0;
-    for dy in 0..dst_h {
+    for (dy, dst_row) in out_rgb.chunks_exact_mut(dst_row_bytes).enumerate() {
         let sy = ((dy as u64 * y_ratio) >> 16) as usize;
-        let row_offset = sy * src_stride;
-        for dx in 0..dst_w {
-            let sx = ((dx as u64 * x_ratio) >> 16) as usize;
-            let src_idx = row_offset + sx * 4;
-            out_rgb[out_idx] = rgba[src_idx];
-            out_rgb[out_idx + 1] = rgba[src_idx + 1];
-            out_rgb[out_idx + 2] = rgba[src_idx + 2];
-            out_idx += 3;
+        let row_slice = &rgba[sy * src_stride..(sy + 1) * src_stride];
+        for (dst_px, &sx_off) in dst_row.chunks_exact_mut(3).zip(x_map.iter()) {
+            dst_px[0] = row_slice[sx_off];
+            dst_px[1] = row_slice[sx_off + 1];
+            dst_px[2] = row_slice[sx_off + 2];
         }
     }
 }
@@ -174,12 +346,14 @@ mod tests {
 
     #[test]
     fn downscale_and_strip_alpha() {
-        // 4x2 RGBA image
         let mut rgba = vec![0u8; 4 * 2 * 4];
         rgba[0..4].copy_from_slice(&[10, 20, 30, 255]);
         rgba[12..16].copy_from_slice(&[40, 50, 60, 255]);
         let mut rgb = Vec::new();
-        rgba_to_scaled_rgb(&rgba, 4, 2, 2, 1, &mut rgb);
+        let mut x_map = Vec::new();
+        let mut sw = 0;
+        let mut dw = 0;
+        rgba_to_scaled_rgb_cached(&rgba, 4, 2, 2, 1, &mut rgb, &mut x_map, &mut sw, &mut dw);
         assert_eq!(rgb.len(), 2 * 1 * 3);
         assert_eq!(&rgb[0..3], &[10, 20, 30]);
     }

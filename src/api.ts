@@ -1,4 +1,4 @@
-import { Channel, invoke } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   ActiveHostSession,
@@ -29,6 +29,60 @@ export function parseVideoFrame(buffer: ArrayBuffer): ParsedVideoFrame | null {
   const seq = high * 0x100000000 + low;
   const jpeg = new Uint8Array(buffer, FRAME_HEADER_LEN);
   return { monitorIdx, width, height, seq, jpeg };
+}
+
+export interface LocalRelayHandle {
+  sendMsg: (msg: ClientMsg) => boolean;
+  close: () => void;
+}
+
+export function openLocalRelaySocket(
+  port: number,
+  onFrame: (frame: ParsedVideoFrame) => void,
+): LocalRelayHandle {
+  let ws: WebSocket | null = null;
+  let closed = false;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const connect = () => {
+    if (closed) return;
+    ws = new WebSocket(`ws://127.0.0.1:${port}`);
+    ws.binaryType = "arraybuffer";
+    ws.onmessage = (evt) => {
+      if (evt.data instanceof ArrayBuffer) {
+        const parsed = parseVideoFrame(evt.data);
+        if (parsed) {
+          onFrame(parsed);
+        }
+      }
+    };
+    ws.onclose = () => {
+      ws = null;
+      if (!closed) {
+        reconnectTimer = setTimeout(connect, 300);
+      }
+    };
+    ws.onerror = () => {
+      ws?.close();
+    };
+  };
+
+  connect();
+
+  return {
+    sendMsg: (msg: ClientMsg) => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(msg));
+        return true;
+      }
+      return false;
+    },
+    close: () => {
+      closed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      ws?.close();
+    },
+  };
 }
 
 export async function getSelfInfo(): Promise<SelfDeviceInfo> {
@@ -81,19 +135,6 @@ export async function terminateHostSession(): Promise<void> {
   return invoke("terminate_host_session");
 }
 
-export async function registerMirrorChannel(
-  onFrame: (frame: ParsedVideoFrame) => void,
-): Promise<void> {
-  const channel = new Channel<ArrayBuffer>();
-  channel.onmessage = (buf) => {
-    const parsed = parseVideoFrame(buf);
-    if (parsed) {
-      onFrame(parsed);
-    }
-  };
-  return invoke("register_mirror_channel", { onFrame: channel });
-}
-
 export async function getActiveMirrorSession(): Promise<ActiveMirrorSession | null> {
   return invoke("get_active_mirror_session");
 }
@@ -102,28 +143,17 @@ export async function terminateMirrorSession(): Promise<void> {
   return invoke("terminate_mirror_session");
 }
 
-export async function connectToPeer(
-  params: {
-    ip: string;
-    port: number;
-    alias: string;
-    pin?: string;
-  },
-  onFrame: (frame: ParsedVideoFrame) => void,
-): Promise<void> {
-  const channel = new Channel<ArrayBuffer>();
-  channel.onmessage = (buf) => {
-    const parsed = parseVideoFrame(buf);
-    if (parsed) {
-      onFrame(parsed);
-    }
-  };
+export async function connectToPeer(params: {
+  ip: string;
+  port: number;
+  alias: string;
+  pin?: string;
+}): Promise<void> {
   return invoke("connect_to_peer", {
     ip: params.ip,
     port: params.port,
     alias: params.alias,
     pin: params.pin ?? null,
-    onFrame: channel,
   });
 }
 

@@ -3,16 +3,14 @@ mod client;
 mod config;
 mod discovery;
 mod input;
+mod local_relay;
 mod protocol;
 mod server;
 mod updater;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use tauri::{
-    ipc::{Channel, InvokeResponseBody},
-    AppHandle, Manager, State,
-};
+use tauri::{AppHandle, Manager, State};
 use tokio::sync::{mpsc, oneshot, watch, Mutex, RwLock};
 
 use client::{
@@ -21,6 +19,7 @@ use client::{
 use config::{current_os_name, generate_pin, load_config, save_config, AppConfig};
 use discovery::{get_local_ipv4s, probe_peer_http, sorted_peers, spawn_discovery_service};
 use input::{read_clipboard_text, write_clipboard_text, InputController};
+use local_relay::{spawn_local_relay, LocalFrameRelay};
 use protocol::{ActiveHostSession, ActiveMirrorSession, ClientMsg, PeerInfo, APP_VERSION};
 use server::{spawn_host_server, HostServerState};
 use updater::{
@@ -35,7 +34,7 @@ pub struct AppState {
     pub host_shutdown_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
     pub active_mirror_session: Arc<RwLock<Option<ActiveMirrorSession>>>,
     pub mirror_shutdown_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
-    pub mirror_channel: Arc<Mutex<Option<Channel<InvokeResponseBody>>>>,
+    pub relay: LocalFrameRelay,
     pub discovery_trigger_tx: mpsc::Sender<()>,
     pub input: InputController,
     pub client_session: Arc<Mutex<Option<ClientSessionHandle>>>,
@@ -47,6 +46,7 @@ struct SelfDeviceInfo {
     os: String,
     local_ips: Vec<String>,
     version: String,
+    relay_port: u16,
 }
 
 #[tauri::command]
@@ -57,6 +57,7 @@ async fn get_self_info(state: State<'_, AppState>) -> Result<SelfDeviceInfo, Str
         os: current_os_name(),
         local_ips: get_local_ipv4s(),
         version: APP_VERSION.to_string(),
+        relay_port: state.relay.port,
     })
 }
 
@@ -202,16 +203,6 @@ async fn terminate_host_session(state: State<'_, AppState>) -> Result<(), String
 }
 
 #[tauri::command]
-async fn register_mirror_channel(
-    state: State<'_, AppState>,
-    on_frame: Channel<InvokeResponseBody>,
-) -> Result<(), String> {
-    let mut guard = state.mirror_channel.lock().await;
-    *guard = Some(on_frame);
-    Ok(())
-}
-
-#[tauri::command]
 async fn get_active_mirror_session(
     state: State<'_, AppState>,
 ) -> Result<Option<ActiveMirrorSession>, String> {
@@ -235,19 +226,18 @@ async fn connect_to_peer(
     port: u16,
     alias: String,
     pin: Option<String>,
-    on_frame: Channel<InvokeResponseBody>,
 ) -> Result<(), String> {
     let cfg = state.config.read().await.clone();
     start_controller_session(
         app,
         state.client_session.clone(),
+        state.relay.clone(),
         cfg.device_id,
         cfg.alias,
         ip,
         port,
         alias,
         pin,
-        on_frame,
     )
     .await
 }
@@ -329,10 +319,12 @@ pub fn run() {
     let host_shutdown_tx = Arc::new(Mutex::new(None));
     let active_mirror_session = Arc::new(RwLock::new(None));
     let mirror_shutdown_tx = Arc::new(Mutex::new(None));
-    let mirror_channel = Arc::new(Mutex::new(None));
     let (discovery_trigger_tx, discovery_trigger_rx) = mpsc::channel(16);
     let input = InputController::spawn();
     let client_session = Arc::new(Mutex::new(None));
+
+    let relay = tauri::async_runtime::block_on(spawn_local_relay(client_session.clone()))
+        .expect("Falha ao iniciar relay de vídeo local");
 
     let app_state = AppState {
         config: config.clone(),
@@ -342,7 +334,7 @@ pub fn run() {
         host_shutdown_tx: host_shutdown_tx.clone(),
         active_mirror_session: active_mirror_session.clone(),
         mirror_shutdown_tx: mirror_shutdown_tx.clone(),
-        mirror_channel: mirror_channel.clone(),
+        relay: relay.clone(),
         discovery_trigger_tx,
         input: input.clone(),
         client_session,
@@ -368,7 +360,7 @@ pub fn run() {
                     shutdown_tx: host_shutdown_tx,
                     active_mirror_session,
                     mirror_shutdown_tx,
-                    mirror_channel,
+                    relay,
                     input,
                 });
             });
@@ -386,7 +378,6 @@ pub fn run() {
             respond_control_request,
             get_active_host_session,
             terminate_host_session,
-            register_mirror_channel,
             get_active_mirror_session,
             terminate_mirror_session,
             connect_to_peer,

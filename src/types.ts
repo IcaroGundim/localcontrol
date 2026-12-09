@@ -23,6 +23,7 @@ export interface SelfDeviceInfo {
   os: string;
   local_ips: string[];
   version: string;
+  relay_port: number;
 }
 
 export interface PeerInfo {

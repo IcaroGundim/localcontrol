@@ -41,15 +41,16 @@ interface ControllerViewProps {
 }
 
 const MIRROR_QUALITY_PRESETS = [
-  { id: "fast", label: "Rápida (45%)", quality: 45, max_width: 1280, max_fps: 28 },
+  { id: "fast", label: "Fluida (45% • 35 FPS)", quality: 45, max_width: 1280, max_fps: 35 },
   {
     id: "balanced",
-    label: "Balanceada (68%)",
-    quality: 68,
-    max_width: 1600,
-    max_fps: 24,
+    label: "Balanceada (65% • 30 FPS)",
+    quality: 65,
+    max_width: 1280,
+    max_fps: 30,
   },
-  { id: "high", label: "Alta (88%)", quality: 88, max_width: 0, max_fps: 20 },
+  { id: "sharp", label: "Nítida (75% • 1600px)", quality: 75, max_width: 1600, max_fps: 24 },
+  { id: "high", label: "Nativa (88% • 20 FPS)", quality: 88, max_width: 0, max_fps: 20 },
 ];
 
 function osLabel(os: string): string {

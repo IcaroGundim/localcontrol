@@ -25,25 +25,31 @@ interface RemoteSessionViewProps {
   activeMonitor: number;
   allowInput: boolean;
   rttMs: number | null;
-  latestFrameRef: React.MutableRefObject<ParsedVideoFrame | null>;
-  frameVersion: number;
+  subscribeFrames: (cb: (frame: ParsedVideoFrame) => void) => () => void;
   stats: RemoteSessionStats;
-  onSendMsg: (msg: ClientMsg) => Promise<void>;
+  onSendMsg: (msg: ClientMsg) => void;
   onDisconnect: () => Promise<void>;
   onSendLocalClipboard: () => Promise<void>;
   onPullRemoteClipboard: () => Promise<void>;
 }
 
 const QUALITY_PRESETS = [
-  { id: "fast", label: "Rápida (45%)", quality: 45, max_width: 1280, max_fps: 28 },
+  { id: "fast", label: "Fluida (45% • 35 FPS)", quality: 45, max_width: 1280, max_fps: 35 },
   {
     id: "balanced",
-    label: "Balanceada (68%)",
-    quality: 68,
+    label: "Balanceada (65% • 30 FPS)",
+    quality: 65,
+    max_width: 1280,
+    max_fps: 30,
+  },
+  {
+    id: "sharp",
+    label: "Nítida (75% • 1600px)",
+    quality: 75,
     max_width: 1600,
     max_fps: 24,
   },
-  { id: "high", label: "Alta (88%)", quality: 88, max_width: 0, max_fps: 20 },
+  { id: "high", label: "Nativa (88% • 20 FPS)", quality: 88, max_width: 0, max_fps: 20 },
 ];
 
 export function RemoteSessionView({
@@ -52,8 +58,7 @@ export function RemoteSessionView({
   activeMonitor,
   allowInput,
   rttMs,
-  latestFrameRef,
-  frameVersion,
+  subscribeFrames,
   stats,
   onSendMsg,
   onDisconnect,
@@ -63,8 +68,8 @@ export function RemoteSessionView({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const lastMoveSentRef = useRef<number>(0);
-  const decodingRef = useRef<boolean>(false);
 
+  const [hasFirstFrame, setHasFirstFrame] = useState(false);
   const [inputEnabled, setInputEnabled] = useState(allowInput);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [presetId, setPresetId] = useState("balanced");
@@ -72,46 +77,69 @@ export function RemoteSessionView({
     null,
   );
 
+  // Zero-React-rerender imperative canvas frame pipeline
   useEffect(() => {
-    const frame = latestFrameRef.current;
-    if (!frame || decodingRef.current) return;
+    let disposed = false;
+    let decoding = false;
+    let pending: ParsedVideoFrame | null = null;
+    let firstSeen = false;
 
-    let cancelled = false;
-    decodingRef.current = true;
+    const pump = () => {
+      if (disposed || decoding || !pending) return;
+      const frame = pending;
+      pending = null;
+      decoding = true;
 
-    const bytes = new Uint8Array(frame.jpeg.byteLength);
-    bytes.set(frame.jpeg);
-    const blob = new Blob([bytes], { type: "image/jpeg" });
-    createImageBitmap(blob)
-      .then((bitmap) => {
-        if (cancelled) {
-          bitmap.close();
-          return;
-        }
-        const canvas = canvasRef.current;
-        if (canvas) {
-          if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-            canvas.width = bitmap.width;
-            canvas.height = bitmap.height;
-          }
-          const ctx = canvas.getContext("2d");
-          if (ctx) {
-            ctx.drawImage(bitmap, 0, 0);
-          }
-        }
-        bitmap.close();
-      })
-      .catch(() => {
-        // Ignore transient decode errors
-      })
-      .finally(() => {
-        decodingRef.current = false;
+      const blob = new Blob([frame.jpeg as Uint8Array<ArrayBuffer>], {
+        type: "image/jpeg",
       });
+      createImageBitmap(blob)
+        .then((bitmap) => {
+          if (disposed) {
+            bitmap.close();
+            return;
+          }
+          const canvas = canvasRef.current;
+          if (canvas) {
+            if (
+              canvas.width !== bitmap.width ||
+              canvas.height !== bitmap.height
+            ) {
+              canvas.width = bitmap.width;
+              canvas.height = bitmap.height;
+            }
+            const ctx = canvas.getContext("2d", { alpha: false });
+            if (ctx) {
+              ctx.drawImage(bitmap, 0, 0);
+            }
+          }
+          bitmap.close();
+          if (!firstSeen) {
+            firstSeen = true;
+            setHasFirstFrame(true);
+          }
+        })
+        .catch(() => {
+          // ignore transient decode error
+        })
+        .finally(() => {
+          decoding = false;
+          if (pending && !disposed) {
+            pump();
+          }
+        });
+    };
+
+    const unsub = subscribeFrames((frame) => {
+      pending = frame;
+      pump();
+    });
 
     return () => {
-      cancelled = true;
+      disposed = true;
+      unsub();
     };
-  }, [frameVersion, latestFrameRef]);
+  }, [subscribeFrames]);
 
   useEffect(() => {
     stageRef.current?.focus();
@@ -163,11 +191,11 @@ export function RemoteSessionView({
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!allowInput || !inputEnabled) return;
     const now = performance.now();
-    if (now - lastMoveSentRef.current < 16) return;
+    if (now - lastMoveSentRef.current < 12) return;
     const pt = normalizedPoint(e);
     if (!pt) return;
     lastMoveSentRef.current = now;
-    void onSendMsg({ type: "mouse_move", ...pt });
+    onSendMsg({ type: "mouse_move", ...pt });
   };
 
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -177,7 +205,7 @@ export function RemoteSessionView({
     const pt = normalizedPoint(e);
     if (!button || !pt) return;
     e.preventDefault();
-    void onSendMsg({ type: "mouse_button", button, down: true, ...pt });
+    onSendMsg({ type: "mouse_button", button, down: true, ...pt });
   };
 
   const handleMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -186,13 +214,13 @@ export function RemoteSessionView({
     const pt = normalizedPoint(e);
     if (!button || !pt) return;
     e.preventDefault();
-    void onSendMsg({ type: "mouse_button", button, down: false, ...pt });
+    onSendMsg({ type: "mouse_button", button, down: false, ...pt });
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     if (!allowInput || !inputEnabled) return;
     e.preventDefault();
-    void onSendMsg({
+    onSendMsg({
       type: "mouse_scroll",
       delta_x: Math.round(e.deltaX),
       delta_y: Math.round(-e.deltaY),
@@ -208,7 +236,7 @@ export function RemoteSessionView({
     }
     e.preventDefault();
     e.stopPropagation();
-    void onSendMsg({
+    onSendMsg({
       type: "key_event",
       code: e.code,
       key: e.key,
@@ -220,11 +248,11 @@ export function RemoteSessionView({
     });
   };
 
-  const changePreset = async (id: string) => {
+  const changePreset = (id: string) => {
     setPresetId(id);
     const found = QUALITY_PRESETS.find((p) => p.id === id);
     if (found) {
-      await onSendMsg({
+      onSendMsg({
         type: "set_quality",
         quality: found.quality,
         max_width: found.max_width,
@@ -246,7 +274,6 @@ export function RemoteSessionView({
       onKeyUp={handleKey(false)}
       className="fixed inset-0 z-40 flex flex-col bg-[#F5F1E8] text-[#17241C] outline-none"
     >
-      {/* Top Session Bar in Light Beige + Forest Green */}
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-[#DFD8C6] bg-[#FAF8F3] px-3 py-2 text-xs">
         <div className="flex items-center gap-3">
           <div className="flex items-center gap-2">
@@ -276,7 +303,7 @@ export function RemoteSessionView({
               <select
                 value={activeMonitor}
                 onChange={(e) =>
-                  void onSendMsg({
+                  onSendMsg({
                     type: "set_monitor",
                     index: Number(e.target.value),
                   })
@@ -296,7 +323,7 @@ export function RemoteSessionView({
             <Sliders className="h-3.5 w-3.5 text-[#607244]" />
             <select
               value={presetId}
-              onChange={(e) => void changePreset(e.target.value)}
+              onChange={(e) => changePreset(e.target.value)}
               className="bg-transparent text-xs outline-none"
             >
               {QUALITY_PRESETS.map((p) => (
@@ -311,9 +338,7 @@ export function RemoteSessionView({
             <>
               <button
                 type="button"
-                onClick={() =>
-                  void onSendMsg({ type: "combo", keys: ["Alt", "Tab"] })
-                }
+                onClick={() => onSendMsg({ type: "combo", keys: ["Alt", "Tab"] })}
                 className="rounded-md border border-[#D8D0BE] bg-white px-2.5 py-1 hover:bg-[#EFEAE0]"
                 title="Enviar Alt+Tab para o PC remoto"
               >
@@ -321,9 +346,7 @@ export function RemoteSessionView({
               </button>
               <button
                 type="button"
-                onClick={() =>
-                  void onSendMsg({ type: "combo", keys: ["Win", "KeyD"] })
-                }
+                onClick={() => onSendMsg({ type: "combo", keys: ["Win", "KeyD"] })}
                 className="hidden rounded-md border border-[#D8D0BE] bg-white px-2.5 py-1 hover:bg-[#EFEAE0] md:inline-block"
                 title="Mostrar Área de Trabalho remota (Win+D)"
               >
@@ -413,9 +436,8 @@ export function RemoteSessionView({
         </div>
       )}
 
-      {/* Video Canvas Stage */}
       <div className="relative flex flex-1 items-center justify-center overflow-hidden bg-[#ECE6D8] p-2">
-        {!latestFrameRef.current && (
+        {!hasFirstFrame && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-sm text-[#5D685B]">
             <div className="h-7 w-7 animate-spin rounded-full border-2 border-[#607244] border-t-transparent" />
             <span>Recebendo tela de {alias}...</span>

@@ -6,62 +6,82 @@ import type { ParsedVideoFrame } from "../types";
 interface MirrorViewerViewProps {
   presenterAlias: string;
   presenterIp: string;
-  latestFrameRef: React.MutableRefObject<ParsedVideoFrame | null>;
-  frameVersion: number;
+  subscribeFrames: (cb: (frame: ParsedVideoFrame) => void) => () => void;
   onCloseMirror: () => Promise<void>;
 }
 
 export function MirrorViewerView({
   presenterAlias,
   presenterIp,
-  latestFrameRef,
-  frameVersion,
+  subscribeFrames,
   onCloseMirror,
 }: MirrorViewerViewProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const decodingRef = useRef(false);
+  const [hasFirstFrame, setHasFirstFrame] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
   useEffect(() => {
-    const frame = latestFrameRef.current;
-    if (!frame || decodingRef.current) return;
+    let disposed = false;
+    let decoding = false;
+    let pending: ParsedVideoFrame | null = null;
+    let firstSeen = false;
 
-    let cancelled = false;
-    decodingRef.current = true;
+    const pump = () => {
+      if (disposed || decoding || !pending) return;
+      const frame = pending;
+      pending = null;
+      decoding = true;
 
-    const bytes = new Uint8Array(frame.jpeg.byteLength);
-    bytes.set(frame.jpeg);
-    const blob = new Blob([bytes], { type: "image/jpeg" });
-    createImageBitmap(blob)
-      .then((bitmap) => {
-        if (cancelled) {
-          bitmap.close();
-          return;
-        }
-        const canvas = canvasRef.current;
-        if (canvas) {
-          if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-            canvas.width = bitmap.width;
-            canvas.height = bitmap.height;
-          }
-          const ctx = canvas.getContext("2d");
-          if (ctx) {
-            ctx.drawImage(bitmap, 0, 0);
-          }
-        }
-        bitmap.close();
-      })
-      .catch(() => {
-        // ignore transient decode error
-      })
-      .finally(() => {
-        decodingRef.current = false;
+      const blob = new Blob([frame.jpeg as Uint8Array<ArrayBuffer>], {
+        type: "image/jpeg",
       });
+      createImageBitmap(blob)
+        .then((bitmap) => {
+          if (disposed) {
+            bitmap.close();
+            return;
+          }
+          const canvas = canvasRef.current;
+          if (canvas) {
+            if (
+              canvas.width !== bitmap.width ||
+              canvas.height !== bitmap.height
+            ) {
+              canvas.width = bitmap.width;
+              canvas.height = bitmap.height;
+            }
+            const ctx = canvas.getContext("2d", { alpha: false });
+            if (ctx) {
+              ctx.drawImage(bitmap, 0, 0);
+            }
+          }
+          bitmap.close();
+          if (!firstSeen) {
+            firstSeen = true;
+            setHasFirstFrame(true);
+          }
+        })
+        .catch(() => {
+          // ignore transient decode error
+        })
+        .finally(() => {
+          decoding = false;
+          if (pending && !disposed) {
+            pump();
+          }
+        });
+    };
+
+    const unsub = subscribeFrames((frame) => {
+      pending = frame;
+      pump();
+    });
 
     return () => {
-      cancelled = true;
+      disposed = true;
+      unsub();
     };
-  }, [frameVersion, latestFrameRef]);
+  }, [subscribeFrames]);
 
   const toggleFullscreen = async () => {
     try {
@@ -128,7 +148,7 @@ export function MirrorViewerView({
       </header>
 
       <div className="relative flex flex-1 items-center justify-center overflow-hidden bg-[#ECE6D8] p-2">
-        {!latestFrameRef.current && (
+        {!hasFirstFrame && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-sm text-[#5D685B]">
             <div className="h-7 w-7 animate-spin rounded-full border-2 border-[#607244] border-t-transparent" />
             <span>Aguardando imagem de {presenterAlias}...</span>

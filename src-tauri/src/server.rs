@@ -15,16 +15,14 @@ use std::sync::{
     Arc,
 };
 use std::time::{Duration, Instant};
-use tauri::{
-    ipc::{Channel, InvokeResponseBody},
-    AppHandle, Emitter, Manager,
-};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, oneshot, watch, Mutex, RwLock};
 use uuid::Uuid;
 
-use crate::capture::{capture_monitor_jpeg, list_monitors, CaptureBuffers};
+use crate::capture::{list_monitors, CaptureBuffers, MonitorCapturer};
 use crate::config::{current_os_name, AppConfig};
 use crate::input::{read_clipboard_text, write_clipboard_text, InputCommand, InputController};
+use crate::local_relay::LocalFrameRelay;
 use crate::protocol::{
     encode_video_frame, now_ms, ActiveHostSession, ActiveMirrorSession, ClientMsg, DeviceHttpInfo,
     IncomingControlRequest, ServerMsg, APP_VERSION,
@@ -39,7 +37,7 @@ pub struct HostServerState {
     pub shutdown_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
     pub active_mirror_session: Arc<RwLock<Option<ActiveMirrorSession>>>,
     pub mirror_shutdown_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
-    pub mirror_channel: Arc<Mutex<Option<Channel<InvokeResponseBody>>>>,
+    pub relay: LocalFrameRelay,
     pub input: InputController,
 }
 
@@ -255,7 +253,6 @@ async fn handle_ws_session(socket: WebSocket, remote_addr: SocketAddr, state: Ho
     }
 }
 
-/// Handles receiving a screen mirror from a remote presenter (this PC is view-only).
 async fn handle_incoming_mirror_session(
     mut ws_tx: futures_util::stream::SplitSink<WebSocket, Message>,
     mut ws_rx: futures_util::stream::SplitStream<WebSocket>,
@@ -330,10 +327,7 @@ async fn handle_incoming_mirror_session(
     while let Some(Ok(msg)) = ws_rx.next().await {
         match msg {
             Message::Binary(bytes) => {
-                let guard = state.mirror_channel.lock().await;
-                if let Some(ch) = guard.as_ref() {
-                    let _ = ch.send(InvokeResponseBody::Raw(bytes.to_vec()));
-                }
+                state.relay.push_frame(bytes.to_vec());
             }
             Message::Text(txt) => {
                 if let Ok(cmd) = serde_json::from_str::<ClientMsg>(&txt) {
@@ -433,7 +427,8 @@ async fn handle_incoming_control_session(
     let force_keyframe = Arc::new(AtomicBool::new(true));
     let capture_running = Arc::new(AtomicBool::new(true));
 
-    let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(3);
+    // Latest-frame watch channel prevents stale frame queueing and minimizes latency
+    let (frame_tx, mut frame_rx) = watch::channel((0u64, Vec::<u8>::new()));
     let (ctrl_reply_tx, mut ctrl_reply_rx) = mpsc::channel::<ServerMsg>(16);
 
     {
@@ -445,6 +440,7 @@ async fn handle_incoming_control_session(
         let capture_running = capture_running.clone();
 
         std::thread::spawn(move || {
+            let mut capturer = MonitorCapturer::new();
             let mut bufs = CaptureBuffers::new();
             let mut last_hash: Option<u64> = None;
             let mut seq: u64 = 0;
@@ -460,7 +456,15 @@ async fn handle_incoming_control_session(
                 let forced = force_keyframe.swap(false, Ordering::Relaxed)
                     || last_sent.elapsed() >= Duration::from_millis(1000);
 
-                match capture_monitor_jpeg(mon_idx, q, mw, last_hash, forced, &mut bufs) {
+                match capturer.capture_next_jpeg(
+                    mon_idx,
+                    q,
+                    mw,
+                    last_hash,
+                    forced,
+                    frame_budget,
+                    &mut bufs,
+                ) {
                     Ok(Some(frame)) => {
                         last_hash = Some(frame.hash);
                         seq += 1;
@@ -472,12 +476,12 @@ async fn handle_incoming_control_session(
                             seq,
                             &frame.jpeg,
                         );
-                        let _ = frame_tx.try_send(packet);
+                        let _ = frame_tx.send((seq, packet));
                     }
                     Ok(None) => {}
                     Err(err) => {
                         tracing::warn!("Captura falhou temporariamente: {err}");
-                        std::thread::sleep(Duration::from_millis(150));
+                        std::thread::sleep(Duration::from_millis(120));
                     }
                 }
 
@@ -492,9 +496,21 @@ async fn handle_incoming_control_session(
     let monitors_shared = Arc::new(RwLock::new(monitors));
 
     let writer_task = tokio::spawn(async move {
+        let mut last_sent_seq = 0u64;
         loop {
             tokio::select! {
-                Some(packet) = frame_rx.recv() => {
+                res = frame_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                    let (seq, packet) = {
+                        let borrowed = frame_rx.borrow_and_update();
+                        if borrowed.0 == last_sent_seq || borrowed.1.is_empty() {
+                            continue;
+                        }
+                        (borrowed.0, borrowed.1.clone())
+                    };
+                    last_sent_seq = seq;
                     if ws_tx.send(Message::Binary(packet.into())).await.is_err() {
                         break;
                     }

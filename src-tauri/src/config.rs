@@ -40,9 +40,9 @@ impl Default for AppConfig {
             auth_mode: "manual".to_string(),
             pin: generate_pin(),
             allow_input: true,
-            quality: 68,
-            max_width: 1600,
-            max_fps: 24,
+            quality: 65,
+            max_width: 1280,
+            max_fps: 30,
             theme: "light".to_string(),
         }
     }
