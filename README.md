@@ -4,10 +4,10 @@ Aplicação desktop em **Rust (Tauri v2)** + **TypeScript & React** para control
 
 ## Download (Windows)
 
-Baixe e execute o mesmo arquivo nos dois computadores (não precisa de instalação):
+Escolha uma das opções abaixo para rodar nos dois computadores — **nenhuma DLL externa é necessária**:
 
-- **[Baixar `localcontrol.exe` (Última versão)](https://github.com/IcaroGundim/localcontrol/releases/latest/download/localcontrol.exe)**
-- Versão atual (`v0.1.0`): [`localcontrol.exe`](https://github.com/IcaroGundim/localcontrol/releases/download/v0.1.0/localcontrol.exe)
+- **[Instalador Windows (`LocalControl-Setup.exe`)](https://github.com/IcaroGundim/localcontrol/releases/latest/download/LocalControl-Setup.exe)** — *Recomendado: cria atalhos e instala automaticamente o WebView2 Runtime caso o Windows ainda não possua.*
+- **[Executável Portátil (`localcontrol.exe`)](https://github.com/IcaroGundim/localcontrol/releases/latest/download/localcontrol.exe)** — *Arquivo único independente (`WebView2LoaderStatic` embutido).*
 - Todas as versões: [GitHub Releases](https://github.com/IcaroGundim/localcontrol/releases)
 
 > Na primeira execução, se o Firewall do Windows solicitar permissão, libere em **Redes Privadas** (`55318/UDP` para descoberta LAN e `55319/TCP` para transmissão).
@@ -32,7 +32,7 @@ Baixe e execute o mesmo arquivo nos dois computadores (não precisa de instalaç
    git tag v0.2.0
    git push origin main --tags
    ```
-3. O workflow [.github/workflows/release.yml](.github/workflows/release.yml) compila `localcontrol.exe` automaticamente e cria a GitHub Release. Quem já tem o app instalado só precisa clicar em **Verificar atualizações → Atualizar agora**.
+3. O workflow [.github/workflows/release.yml](.github/workflows/release.yml) compila o `localcontrol.exe` (estático, sem dependências externas) e o instalador `LocalControl-Setup.exe` automaticamente na GitHub Release.
 
 ## Desenvolvimento e Testes
 
@@ -43,7 +43,7 @@ cd src-tauri && cargo test
 npx tauri dev
 ```
 
-Para gerar o executável standalone (`src-tauri/target/release/localcontrol.exe`):
+Para gerar o executável local (`src-tauri/target/release/localcontrol.exe`):
 
 ```bash
 npx tauri build --no-bundle

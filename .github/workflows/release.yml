@@ -21,17 +21,27 @@ jobs:
           node-version: "22"
           cache: "npm"
 
-      - name: Setup Rust stable
+      - name: Setup Rust stable (MSVC)
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
 
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Build Tauri executable
-        run: npx tauri build --no-bundle
+      - name: Build Tauri executable and NSIS installer
+        run: npx tauri build --bundles nsis
 
-      - name: Create GitHub Release with localcontrol.exe
+      - name: Prepare consistent installer filename
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          Copy-Item $setup.FullName "LocalControl-Setup.exe"
+
+      - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: src-tauri/target/release/localcontrol.exe
+          files: |
+            src-tauri/target/release/localcontrol.exe
+            LocalControl-Setup.exe
           generate_release_notes: true

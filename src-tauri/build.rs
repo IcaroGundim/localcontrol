@@ -13,6 +13,31 @@ fn main() {
                 }
             }
         }
+
+        // On windows-gnu, webview2-com-sys links dynamically to WebView2Loader.dll.
+        // Copy it next to the built binary so local GNU builds run directly.
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+            let out_path = std::path::PathBuf::from(&out_dir);
+            if let Some(build_dir) = out_path.parent().and_then(|p| p.parent()) {
+                if let Some(profile_dir) = build_dir.parent() {
+                    if let Ok(entries) = std::fs::read_dir(build_dir) {
+                        for entry in entries.flatten() {
+                            let name = entry.file_name();
+                            if name.to_string_lossy().starts_with("webview2-com-sys-") {
+                                let dll = entry.path().join("out").join("x64").join("WebView2Loader.dll");
+                                if dll.exists() {
+                                    let dest = profile_dir.join("WebView2Loader.dll");
+                                    if !dest.exists() {
+                                        let _ = std::fs::copy(&dll, dest);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     tauri_build::build()
 }
